@@ -3,8 +3,61 @@ import XCTVapor
 import Vapor
 import VaporTestUtils
 import NIOCore
+import NIOFoundationCompat
 
 class ValidationTests: XCTestCase {
+    func testValidationWithGlobalJSONDecoderThatDropsUserInfo() throws {
+        struct Signup: Content, Validatable {
+            let email: String
+
+            static func validations(_ validations: inout Validations) {
+                validations.add("email", as: String.self, is: .email)
+            }
+        }
+
+        struct LegacyJSONDecoder: ContentDecoder {
+            let decoder: JSONDecoder
+
+            init(dateStrategy: JSONDecoder.DateDecodingStrategy = .deferredToDate) {
+                self.decoder = JSONDecoder()
+                self.decoder.dateDecodingStrategy = dateStrategy
+            }
+
+            func decode<D>(_ decodable: D.Type, from body: ByteBuffer, headers: HTTPHeaders) throws -> D where D: Decodable {
+                let data = body.getData(at: body.readerIndex, length: body.readableBytes) ?? Data()
+                return try self.decoder.decode(D.self, from: data)
+            }
+        }
+
+        let previous = ContentConfiguration.global
+        defer { ContentConfiguration.global = previous }
+
+        var contentConfig = ContentConfiguration()
+        contentConfig.use(encoder: JSONEncoder.custom(dates: .iso8601), for: .json)
+        contentConfig.use(decoder: JSONDecoder.custom(dates: .iso8601), for: .json)
+        ContentConfiguration.global = contentConfig
+
+        ContentConfiguration.global.use(encoder: JSONEncoder.custom(dates: .iso8601), for: .json)
+        ContentConfiguration.global.use(decoder: LegacyJSONDecoder(dateStrategy: .iso8601), for: .json)
+
+        let app = Application(.testing)
+        defer { app.shutdown() }
+
+        app.post("signup") { req -> HTTPStatus in
+            try Signup.validate(content: req)
+            _ = try req.content.decode(Signup.self)
+            return .ok
+        }
+
+        try app.testable().test(.POST, "/signup", beforeRequest: { req in
+            try req.content.encode([
+                "email": "taylor@vapor.codes"
+            ], as: .json)
+        }) { res in
+            XCTAssertEqual(res.status, .ok, "response body: \(res.body.string)")
+        }
+    }
+
     func testValidate() throws {
         struct User: Validatable, Codable {
             enum Gender: String, CaseIterable, Codable {
